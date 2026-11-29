@@ -1,0 +1,12 @@
+name: AltarBorder
+version: "3,0"
+main: testylemonad.border.AltarBorder
+api-version: "1.21"
+author: TestyLemonad
+description: Плагин на алтари для расширения границы мира с гибкой кастомизацией практически ВСЕГО
+
+commands:
+  altarborder:
+    description: Основная команда управления плагином AltarBorder
+    permission: altarborder.admin
+    usage: /<command> reload

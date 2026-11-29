@@ -1,0 +1,447 @@
+package testylemonad.border;
+
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.Particle;
+import org.bukkit.Sound;
+import org.bukkit.World;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Item;
+import org.bukkit.entity.ItemFrame;
+import org.bukkit.entity.Player;
+import org.bukkit.event.Listener;
+import org.bukkit.inventory.ItemFlag;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.ShapedRecipe;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.util.Vector;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor {
+
+    private Location altarLocation;
+    private double altarRadius;
+    private final Map<String, Integer> resourceRewards = new HashMap<>();
+    
+    // Стационарные эффекты частиц
+    private Particle ringParticle;
+    private Particle centerParticle;
+    private double ringSpeed;
+    private int ringDensity;
+
+    // Стационарные настройки поглощения (Успех)
+    private Sound successSound;
+    private float successVolume;
+    private float successPitch;
+    private Particle successParticle;
+    private int successParticleCount;
+    private double successParticleOffset;
+
+    // Стационарные настройки выбрасывания (Неудача)
+    private Sound rejectSound;
+    private float rejectVolume;
+    private float rejectPitch;
+    private Particle rejectParticle;
+    private int rejectParticleCount;
+    private double rejectParticleOffset;
+    private double rejectPushForce;
+    private double rejectVerticalForce;
+
+    // Общие настройки границы
+    private int borderSpeedSeconds;
+
+    // ПОРТАТИВНЫЙ АЛТАРЬ - НАСТРОЙКИ ПРЕДМЕТА
+    private String portableItemName;
+    private List<String> portableItemLore;
+    private Material portableItemMaterial;
+    private Enchantment portableGlowEnchant;
+    private int portableGlowLevel;
+
+    // ПОРТАТИВНЫЙ АЛТАРЬ - НАСТРОЙКИ ФУНКЦИОНАЛА
+    private int portableScanInterval;
+    private double portableAltarRadius;
+    private Particle portableRingParticle;
+    private Particle portableCenterParticle;
+    private double portableRingSpeed;
+    private int portableRingDensity;
+    private Sound portableSuccessSound;
+    private float portableSuccessVolume;
+    private float portableSuccessPitch;
+    private Particle portableSuccessParticle;
+    private Sound portableRejectSound;
+    private float portableRejectVolume;
+    private float portableRejectPitch;
+    private Particle portableRejectParticle;
+
+    private BukkitTask mainTickerTask;
+    private BukkitTask portableScannerTask;
+    private final NamespacedKey recipeKey = new NamespacedKey(this, "portable_altar");
+
+    @Override
+    public void onEnable() {
+        saveDefaultConfig();
+        loadPluginConfig();
+
+        if (getCommand("altarborder") != null) {
+            getCommand("altarborder").setExecutor(this);
+        }
+        
+        getLogger().info("AltarBorder запущен на пакете testylemonad.border!");
+    }
+
+    @Override
+    public void onDisable() {
+        stopTasks();
+    }
+
+    private void stopTasks() {
+        if (mainTickerTask != null) {
+            mainTickerTask.cancel();
+            mainTickerTask = null;
+        }
+        if (portableScannerTask != null) {
+            portableScannerTask.cancel();
+            portableScannerTask = null;
+        }
+    }
+
+    private void loadPluginConfig() {
+        stopTasks();
+
+        reloadConfig();
+
+        // 1. Координаты главного алтаря
+        String worldName = getConfig().getString("altar.world", "world");
+        altarLocation = new Location(
+                Bukkit.getWorld(worldName), 
+                getConfig().getDouble("altar.x", 0.0),
+                getConfig().getDouble("altar.y", 64.0),
+                getConfig().getDouble("altar.z", 0.0)
+        );
+        altarRadius = getConfig().getDouble("altar.radius", 1.5);
+
+        // Настройки частиц главного алтаря
+        ringParticle = parseParticle(getConfig().getString("particles.ring-type", "WITCH"), Particle.WITCH);
+        centerParticle = parseParticle(getConfig().getString("particles.center-type", "FLAME"), Particle.FLAME);
+        ringSpeed = getConfig().getDouble("particles.ring-speed", 0.1);
+        ringDensity = getConfig().getInt("particles.ring-density", 2);
+
+        // Настройки поглощения главного алтаря
+        successSound = parseSound(getConfig().getString("success.sound", "BLOCK_PORTAL_TRAVEL"), Sound.BLOCK_PORTAL_TRAVEL);
+        successVolume = (float) getConfig().getDouble("success.volume", 0.5);
+        successPitch = (float) getConfig().getDouble("success.pitch", 2.0);
+        successParticle = parseParticle(getConfig().getString("success.particle-type", "PORTAL"), Particle.PORTAL);
+        successParticleCount = getConfig().getInt("success.particle-count", 15);
+        successParticleOffset = getConfig().getDouble("success.particle-offset", 0.2);
+
+        // Настройки выбрасывания главного алтаря
+        rejectSound = parseSound(getConfig().getString("reject.sound", "ENTITY_CHICKEN_EGG"), Sound.ENTITY_CHICKEN_EGG);
+        rejectVolume = (float) getConfig().getDouble("reject.volume", 1.0);
+        rejectPitch = (float) getConfig().getDouble("reject.pitch", 0.5);
+        rejectParticle = parseParticle(getConfig().getString("reject.particle-type", "SMOKE"), Particle.SMOKE);
+        rejectParticleCount = getConfig().getInt("reject.particle-count", 5);
+        rejectParticleOffset = getConfig().getDouble("reject.particle-offset", 0.1);
+        rejectPushForce = getConfig().getDouble("reject.push-force", 0.6);
+        rejectVerticalForce = getConfig().getDouble("reject.vertical-force", 0.4);
+
+        // Общие настройки барьера
+        borderSpeedSeconds = getConfig().getInt("border.speed-seconds", 2);
+
+        // 2. ЗАГРУЗКА ПОРТАТИВНОГО АЛТАРЯ
+        portableItemName = getConfig().getString("portable-altar.item.name", "&dПортативный алтарь").replace("&", "§");
+        portableItemLore = getConfig().getStringList("portable-altar.item.lore");
+        for (int i = 0; i < portableItemLore.size(); i++) {
+            portableItemLore.set(i, portableItemLore.get(i).replace("&", "§"));
+        }
+        
+        try {
+            portableItemMaterial = Material.valueOf(getConfig().getString("portable-altar.item.material", "NETHER_STAR").toUpperCase());
+        } catch (IllegalArgumentException e) {
+            portableItemMaterial = Material.NETHER_STAR;
+            getLogger().warning("Некорректный материал предмета портативного алтаря! Выбран NETHER_STAR.");
+        }
+
+        try {
+            @SuppressWarnings("deprecation")
+            Enchantment ench = Enchantment.getByKey(NamespacedKey.minecraft(getConfig().getString("portable-altar.item.glow-enchantment", "unbreaking").toLowerCase()));
+            portableGlowEnchant = (ench != null) ? ench : Enchantment.UNBREAKING;
+        } catch (Exception e) {
+            portableGlowEnchant = Enchantment.UNBREAKING;
+        }
+        portableGlowLevel = getConfig().getInt("portable-altar.item.glow-level", 1);
+
+        // Функциональные параметры портативного алтаря
+        portableScanInterval = getConfig().getInt("portable-altar.functional.scan-interval-ticks", 20);
+        portableAltarRadius = getConfig().getDouble("portable-altar.functional.radius", 1.0);
+        portableRingParticle = parseParticle(getConfig().getString("portable-altar.functional.particles.ring-type", "FLAME"), Particle.FLAME);
+        portableCenterParticle = parseParticle(getConfig().getString("portable-altar.functional.particles.center-type", "HAPPY_VILLAGER"), Particle.HAPPY_VILLAGER);
+        portableRingSpeed = getConfig().getDouble("portable-altar.functional.particles.ring-speed", 0.05);
+        portableRingDensity = getConfig().getInt("portable-altar.functional.particles.ring-density", 5);
+
+        portableSuccessSound = parseSound(getConfig().getString("portable-altar.functional.success.sound", "EVENT_MOB_EFFECT_TRIAL_OMEN"), Sound.EVENT_MOB_EFFECT_TRIAL_OMEN);
+        portableSuccessVolume = (float) getConfig().getDouble("portable-altar.functional.success.volume", 10.0);
+        portableSuccessPitch = (float) getConfig().getDouble("portable-altar.functional.success.pitch", 0.8);
+        portableSuccessParticle = parseParticle(getConfig().getString("portable-altar.functional.success.particle-type", "TRIAL_OMEN"), Particle.TRIAL_OMEN);
+
+        portableRejectSound = parseSound(getConfig().getString("portable-altar.functional.reject.sound", "BLOCK_STEM_FALL"), Sound.BLOCK_STEM_FALL);
+        portableRejectVolume = (float) getConfig().getDouble("portable-altar.functional.reject.volume", 0.5);
+        portableRejectPitch = (float) getConfig().getDouble("portable-altar.functional.reject.pitch", 1.1);
+        portableRejectParticle = parseParticle(getConfig().getString("portable-altar.functional.reject.particle-type", "SMOKE"), Particle.SMOKE);
+
+        // Загрузка наград за ресурсы
+        resourceRewards.clear();
+        ConfigurationSection rewardsSection = getConfig().getConfigurationSection("rewards");
+        if (rewardsSection != null) {
+            for (String key : rewardsSection.getKeys(false)) {
+                int value = rewardsSection.getInt(key);
+                resourceRewards.put(key.toUpperCase(), value);
+            }
+        }
+
+        // Перерегистрация крафта
+        registerPortableAltarRecipe();
+
+        // Запуск планировщиков
+        startAltarTicker();
+        startPortableAltarScanner();
+    }
+
+    private Particle parseParticle(String input, Particle def) {
+        if (input == null || input.isEmpty()) return def;
+        String formatted = input.replace("minecraft:", "").replace(".", "_").toUpperCase().trim();
+        try {
+            return Particle.valueOf(formatted);
+        } catch (IllegalArgumentException e) {
+            for (Particle p : Particle.values()) {
+                if (p.name().contains(formatted) || formatted.contains(p.name())) return p;
+            }
+            return def;
+        }
+    }
+
+    private Sound parseSound(String input, Sound def) {
+        if (input == null || input.isEmpty()) return def;
+        String formatted = input.replace("minecraft:", "").replace(".", "_").toUpperCase().trim();
+        try {
+            return Sound.valueOf(formatted);
+        } catch (IllegalArgumentException e) {
+            for (Sound s : Sound.values()) {
+                if (s.name().contains(formatted) || formatted.contains(s.name())) return s;
+            }
+            return def;
+        }
+    }
+
+    // Создание ItemStack портативного алтаря
+    private ItemStack createPortableAltarItem() {
+        ItemStack item = new ItemStack(portableItemMaterial);
+        ItemMeta meta = item.getItemMeta();
+        if (meta != null) {
+            meta.setDisplayName(portableItemName);
+            meta.setLore(portableItemLore);
+            meta.addEnchant(portableGlowEnchant, portableGlowLevel, true);
+            meta.addItemFlags(ItemFlag.HIDE_ENCHANTS);
+            item.setItemMeta(meta);
+        }
+        return item;
+    }
+
+    // Регистрация рецепта крафта
+    private void registerPortableAltarRecipe() {
+        Bukkit.removeRecipe(recipeKey);
+
+        ItemStack result = createPortableAltarItem();
+        ShapedRecipe recipe = new ShapedRecipe(recipeKey, result);
+
+        List<String> shapeLines = getConfig().getStringList("portable-altar.recipe.shape");
+        if (shapeLines.size() == 3) {
+            recipe.shape(shapeLines.get(0), shapeLines.get(1), shapeLines.get(2));
+        } else {
+            recipe.shape(" P ", "MNE", "DDD"); // Дефолт по картинке, если сбили конфиг
+        }
+
+        ConfigurationSection ingredientsSection = getConfig().getConfigurationSection("portable-altar.recipe.ingredients");
+        if (ingredientsSection != null) {
+            for (String key : ingredientsSection.getKeys(false)) {
+                String matName = ingredientsSection.getString(key, "AIR");
+                try {
+                    Material mat = Material.valueOf(matName.toUpperCase());
+                    recipe.setIngredient(key.charAt(0), mat);
+                } catch (IllegalArgumentException e) {
+                    getLogger().warning("Неправильный материал ингредиента '" + matName + "' для крафта!");
+                }
+            }
+        }
+        Bukkit.addRecipe(recipe);
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (args.length > 0 && args[0].equalsIgnoreCase("reload")) {
+            if (!sender.hasPermission("altarborder.admin")) {
+                sender.sendMessage("§cУ вас нет прав на выполнение этой команды!");
+                return true;
+            }
+            
+            loadPluginConfig();
+            sender.sendMessage("§a[AltarBorder] Конфигурация успешно перезагружена!");
+            return true;
+        }
+        
+        sender.sendMessage("§6[AltarBorder] §7Используйте: §e/altarborder reload");
+        return true;
+    }
+
+    // 1. ТИКЕР ГЛАВНОГО АЛТАРЯ И КРАСИВОЙ АНИМАЦИИ ВСЕХ АЛТАРЕЙ
+    private void startAltarTicker() {
+        mainTickerTask = new BukkitRunnable() {
+            double mainAngle = 0;
+            double portableAngle = 0;
+
+            @Override
+            public void run() {
+                // Анимация стационарного алтаря
+                if (altarLocation.getWorld() != null) {
+                    mainAngle += ringSpeed;
+                    for (int i = 0; i < ringDensity; i++) {
+                        double offset = (Math.PI * 2 / ringDensity) * i;
+                        double x = altarRadius * Math.cos(mainAngle + offset);
+                        double z = altarRadius * Math.sin(mainAngle + offset);
+                        Location pLoc = altarLocation.clone().add(x, 0.2, z);
+                        altarLocation.getWorld().spawnParticle(ringParticle, pLoc, 1, 0, 0, 0, 0);
+                    }
+                    if (Math.random() < 0.2) {
+                        altarLocation.getWorld().spawnParticle(centerParticle, altarLocation.clone().add(0, 0.5, 0), 3, 0.05, 0.05, 0.05, 0.02);
+                    }
+                    processAltarLogic(altarLocation, altarRadius, successSound, successVolume, successPitch, successParticle, successParticleCount, successParticleOffset, rejectSound, rejectVolume, rejectPitch, rejectParticle, rejectParticleCount, rejectParticleOffset);
+                }
+
+                // Визуальные эффекты (частицы) для портативных алтарей крутятся быстро и плавно в основном тиканье (каждые 2 тика)
+                portableAngle += portableRingSpeed;
+                for (World world : Bukkit.getWorlds()) {
+                    for (ItemFrame frame : world.getEntitiesByClass(ItemFrame.class)) {
+                        if (isPortableAltarItem(frame.getItem())) {
+                            Location centerLoc = frame.getLocation().getBlock().getLocation().add(0.5, 0.1, 0.5);
+                            for (int i = 0; i < portableRingDensity; i++) {
+                                double offset = (Math.PI * 2 / portableRingDensity) * i;
+                                double x = portableAltarRadius * Math.cos(portableAngle + offset);
+                                double z = portableAltarRadius * Math.sin(portableAngle + offset);
+                                world.spawnParticle(portableRingParticle, centerLoc.clone().add(x, 0.1, z), 1, 0, 0, 0, 0);
+                            }
+                            if (Math.random() < 0.2) {
+                                world.spawnParticle(portableCenterParticle, centerLoc.clone().add(0, 0.3, 0), 2, 0.05, 0.05, 0.05, 0.01);
+                            }
+                        }
+                    }
+                }
+            }
+        }.runTaskTimer(this, 0L, 2L);
+    }
+
+    // 2. СКАНЕР ПРЕДМЕТОВ ВОКРУГ ПОРТАТИВНЫХ РАМОК (Раз в секунду / кастомный интервал)
+    private void startPortableAltarScanner() {
+        portableScannerTask = new BukkitRunnable() {
+            @Override
+            public void run() {
+                for (World world : Bukkit.getWorlds()) {
+                    for (ItemFrame frame : world.getEntitiesByClass(ItemFrame.class)) {
+                        if (isPortableAltarItem(frame.getItem())) {
+                            Location centerLoc = frame.getLocation().getBlock().getLocation().add(0.5, 0.1, 0.5);
+                            processAltarLogic(
+                                    centerLoc, portableAltarRadius,
+                                    portableSuccessSound, portableSuccessVolume, portableSuccessPitch, portableSuccessParticle, successParticleCount, successParticleOffset,
+                                    portableRejectSound, portableRejectVolume, portableRejectPitch, portableRejectParticle, rejectParticleCount, rejectParticleOffset
+                            );
+                        }
+                    }
+                }
+            }
+        }.runTaskTimer(this, 0L, (long) portableScanInterval);
+    }
+
+    // Проверка, является ли предмет в рамке портативным алтарем
+    private boolean isPortableAltarItem(ItemStack item) {
+        if (item == null || item.getType() != portableItemMaterial) return false;
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null || !meta.hasDisplayName()) return false;
+        return meta.getDisplayName().equals(portableItemName);
+    }
+
+    // Общая механика работы логики алтаря (для главного и переносных)
+    private void processAltarLogic(Location center, double radius, Sound sSound, float sVol, float sPit, Particle sPart, int sCount, double sOffset, Sound rSound, float rVol, float rPit, Particle rPart, int rCount, double rOffset) {
+        if (center.getWorld() == null) return;
+        
+        center.getWorld().getNearbyEntities(center, radius, 1.0, radius).forEach(entity -> {
+            if (entity instanceof Item) {
+                Item itemEntity = (Item) entity;
+                if (itemEntity.hasMetadata("altar_processed")) return;
+
+                ItemStack stack = itemEntity.getItemStack();
+                String typeName = stack.getType().name();
+                int amount = stack.getAmount();
+
+                if (resourceRewards.containsKey(typeName)) {
+                    int blocksToAdd = resourceRewards.get(typeName) * amount;
+                    
+                    center.getWorld().spawnParticle(sPart, itemEntity.getLocation(), sCount, sOffset, sOffset, sOffset, 0.5);
+                    center.getWorld().playSound(center, sSound, sVol, sPit);
+                    
+                    itemEntity.remove();
+                    
+                    Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "worldborder add " + blocksToAdd + " " + borderSpeedSeconds);
+                    
+                    String broadcastMsg = getConfig().getString("messages.border-expanded", "&d[Алтарь] &aПринято: &e{amount}x {item}&a! Мир расширен на &e{size} &aблоков!");
+                    broadcastMsg = broadcastMsg
+                            .replace("{amount}", String.valueOf(amount))
+                            .replace("{item}", typeName.replace("_", " "))
+                            .replace("{size}", String.valueOf(blocksToAdd));
+                    
+                    Bukkit.broadcastMessage(broadcastMsg.replace("&", "§"));
+                
+                } else {
+                    Player thrower = null;
+                    double closestDist = 10.0;
+                    for (Player p : center.getWorld().getPlayers()) {
+                        double dist = p.getLocation().distance(center);
+                        if (dist < closestDist) {
+                            closestDist = dist;
+                            thrower = p;
+                        }
+                    }
+
+                    Vector pushVector;
+                    if (thrower != null) {
+                        pushVector = thrower.getLocation().toVector().subtract(itemEntity.getLocation().toVector()).normalize();
+                    } else {
+                        pushVector = new Vector(Math.random() - 0.5, 1.0, Math.random() - 0.5).normalize();
+                    }
+
+                    pushVector.multiply(rejectPushForce).setY(rejectVerticalForce); 
+                    itemEntity.setVelocity(pushVector);
+
+                    itemEntity.setMetadata("altar_processed", new org.bukkit.metadata.FixedMetadataValue(AltarBorder.this, true));
+                    Bukkit.getScheduler().runTaskLater(AltarBorder.this, () -> {
+                        if (itemEntity.isValid()) itemEntity.removeMetadata("altar_processed", AltarBorder.this);
+                    }, 10L);
+
+                    center.getWorld().playSound(itemEntity.getLocation(), rSound, rVol, rPit);
+                    center.getWorld().spawnParticle(rPart, itemEntity.getLocation(), rCount, rOffset, rOffset, rOffset, 0.01);
+                }
+            }
+        });
+    }
+}
