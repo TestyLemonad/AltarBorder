@@ -271,7 +271,7 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
         if (shapeLines.size() == 3) {
             recipe.shape(shapeLines.get(0), shapeLines.get(1), shapeLines.get(2));
         } else {
-            recipe.shape(" P ", "MNE", "DDD"); // Дефолт по картинке, если сбили конфиг
+            recipe.shape(" P ", "MHE", "DDD"); // Дефолт по картинке, если сбили конфиг
         }
 
         ConfigurationSection ingredientsSection = getConfig().getConfigurationSection("portable-altar.recipe.ingredients");
