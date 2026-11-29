@@ -19,7 +19,7 @@ border:
 
 # НАСТРОЙКИ УСПЕШНОГО ПОГЛОЩЕНИЯ РЕСУРСА
 success:
-  sound: "EVENT_MOB_EFfECT_TRIAL_OMEN" # Звук при приёме предмета (из Bukkit Sound)
+  sound: "EVENT_MOB_EFFECT_TRIAL_OMEN" # Звук при приёме предмета (из Bukkit Sound)
   volume: 10 # Громкость звука
   pitch: 0.8 # Тональность (0.5 - низкий, 2.0 - высокий)
   particle-type: "TRIAL_OMEN" # Взрыв каких частиц произойдёт
@@ -74,7 +74,6 @@ portable-altar:
       H: "HEART_OF_THE_SEA"
       E: "ECHO_SHARD"
       D: "DIAMOND"
-      " ": "AIR"
 
   # Функционал портативного алтаря, когда он висит внутри ItemFrame (Рамки)
   functional:
