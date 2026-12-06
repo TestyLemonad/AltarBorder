@@ -30,6 +30,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.StringJoiner;
 
 public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor {
 
@@ -89,6 +91,15 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
 
     private BukkitTask mainTickerTask;
     private BukkitTask portableScannerTask;
+
+    // Aggregated large-expansion notifications, keyed by the contributor's UUID.
+    private boolean largeExpansionNotificationsEnabled;
+    private double largeExpansionThreshold;
+    private double largeExpansionTolerance;
+    private long largeExpansionQuietPeriodTicks;
+    private String largeExpansionMessage;
+    private final Map<UUID, ContributionSession> contributionSessions = new HashMap<>();
+
     private final NamespacedKey recipeKey = new NamespacedKey(this, "portable_altar");
 
     @Override
@@ -117,6 +128,12 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
             portableScannerTask.cancel();
             portableScannerTask = null;
         }
+        for (ContributionSession session : contributionSessions.values()) {
+            if (session.timeoutTask != null) {
+                session.timeoutTask.cancel();
+            }
+        }
+        contributionSessions.clear();
     }
 
     private void loadPluginConfig() {
@@ -160,6 +177,16 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
 
         // Общие настройки барьера
         borderSpeedSeconds = getConfig().getInt("border.speed-seconds", 2);
+
+        // Уведомления суммарного вклада игрока (тихое окно продлевается после каждого предмета)
+        largeExpansionNotificationsEnabled = getConfig().getBoolean("large-expansion.enabled", true);
+        largeExpansionThreshold = Math.max(0.0, getConfig().getDouble("large-expansion.threshold", 1000.0));
+        largeExpansionTolerance = getConfig().getDouble("large-expansion.tolerance", 0.0);
+        long quietPeriodSeconds = Math.max(1L, Math.min(1_073_741_823L,
+                getConfig().getLong("large-expansion.quiet-period-seconds", 10L)));
+        largeExpansionQuietPeriodTicks = quietPeriodSeconds * 20L;
+        largeExpansionMessage = getConfig().getString("large-expansion.message",
+                "&d[Алтарь] &e{player} &aвнёс большой вклад: граница расширена на &e{size} &aблоков за &e{contributions} &aвклад(ов)!");
 
         // 2. ЗАГРУЗКА ПОРТАТИВНОГО АЛТАРЯ
         portableItemName = getConfig().getString("portable-altar.item.name", "&dПортативный алтарь").replace("&", "§");
@@ -381,6 +408,65 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
         return meta.getDisplayName().equals(portableItemName);
     }
 
+    private void recordContribution(Item item, String material, int amount, int blocksAdded) {
+        if (!largeExpansionNotificationsEnabled) return;
+
+        UUID contributorId = item.getThrower();
+        if (contributorId == null) return;
+
+        ContributionSession session = contributionSessions.computeIfAbsent(contributorId, id -> {
+            Player onlinePlayer = Bukkit.getPlayer(id);
+            String playerName = onlinePlayer != null ? onlinePlayer.getName() : Bukkit.getOfflinePlayer(id).getName();
+            return new ContributionSession(playerName == null ? id.toString() : playerName);
+        });
+
+        session.blocksAdded += blocksAdded;
+        session.itemAmount += amount;
+        session.contributions++;
+        session.items.merge(material, amount, Integer::sum);
+
+        if (session.timeoutTask != null) session.timeoutTask.cancel();
+        session.timeoutTask = new BukkitRunnable() {
+            @Override
+            public void run() {
+                if (contributionSessions.get(contributorId) != session) return;
+                contributionSessions.remove(contributorId);
+                notifyLargeExpansion(session);
+            }
+        }.runTaskLater(this, largeExpansionQuietPeriodTicks);
+    }
+
+    private void notifyLargeExpansion(ContributionSession session) {
+        double effectiveThreshold = Math.max(0.0, largeExpansionThreshold + largeExpansionTolerance);
+        if (session.blocksAdded < effectiveThreshold) return;
+
+        StringJoiner itemSummary = new StringJoiner(", ");
+        session.items.keySet().stream().sorted().forEach(type ->
+                itemSummary.add(type.replace("_", " ") + " x" + session.items.get(type)));
+
+        String message = largeExpansionMessage
+                .replace("{player}", session.playerName)
+                .replace("{size}", String.valueOf(session.blocksAdded))
+                .replace("{threshold}", String.valueOf(effectiveThreshold))
+                .replace("{contributions}", String.valueOf(session.contributions))
+                .replace("{amount}", String.valueOf(session.itemAmount))
+                .replace("{items}", itemSummary.toString());
+        Bukkit.broadcastMessage(message.replace("&", "§"));
+    }
+
+    private static class ContributionSession {
+        private final String playerName;
+        private final Map<String, Integer> items = new HashMap<>();
+        private int blocksAdded;
+        private int itemAmount;
+        private int contributions;
+        private BukkitTask timeoutTask;
+
+        private ContributionSession(String playerName) {
+            this.playerName = playerName;
+        }
+    }
+
     // Общая механика работы логики алтаря (для главного и переносных)
     private void processAltarLogic(Location center, double radius, Sound sSound, float sVol, float sPit, Particle sPart, int sCount, double sOffset, Sound rSound, float rVol, float rPit, Particle rPart, int rCount, double rOffset) {
         if (center.getWorld() == null) return;
@@ -399,18 +485,11 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
                     
                     center.getWorld().spawnParticle(sPart, itemEntity.getLocation(), sCount, sOffset, sOffset, sOffset, 0.5);
                     center.getWorld().playSound(center, sSound, sVol, sPit);
-                    
+
+                    recordContribution(itemEntity, typeName, amount, blocksToAdd);
                     itemEntity.remove();
-                    
+
                     Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "worldborder add " + blocksToAdd + " " + borderSpeedSeconds);
-                    
-                    String broadcastMsg = getConfig().getString("messages.border-expanded", "&d[Алтарь] &aПринято: &e{amount}x {item}&a! Мир расширен на &e{size} &aблоков!");
-                    broadcastMsg = broadcastMsg
-                            .replace("{amount}", String.valueOf(amount))
-                            .replace("{item}", typeName.replace("_", " "))
-                            .replace("{size}", String.valueOf(blocksToAdd));
-                    
-                    Bukkit.broadcastMessage(broadcastMsg.replace("&", "§"));
                 
                 } else {
                     Player thrower = null;
