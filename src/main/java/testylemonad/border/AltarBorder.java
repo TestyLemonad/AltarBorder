@@ -7,16 +7,18 @@ import org.bukkit.NamespacedKey;
 import org.bukkit.Particle;
 import org.bukkit.Sound;
 import org.bukkit.World;
+import org.bukkit.WorldBorder;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.enchantments.Enchantment;
-import org.bukkit.entity.Entity;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.ItemFrame;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.ItemMergeEvent;
 import org.bukkit.inventory.ItemFlag;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.ShapedRecipe;
@@ -31,6 +33,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.StringJoiner;
 
 public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor {
@@ -65,6 +69,10 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
 
     // Общие настройки границы
     private int borderSpeedSeconds;
+    private double instantExpansionThreshold;
+    private double borderTarget;
+    private long borderDeadline;
+    private boolean borderAnimating;
 
     // ПОРТАТИВНЫЙ АЛТАРЬ - НАСТРОЙКИ ПРЕДМЕТА
     private String portableItemName;
@@ -106,6 +114,7 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
     public void onEnable() {
         saveDefaultConfig();
         loadPluginConfig();
+        Bukkit.getPluginManager().registerEvents(this, this);
 
         if (getCommand("altarborder") != null) {
             getCommand("altarborder").setExecutor(this);
@@ -176,7 +185,8 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
         rejectVerticalForce = getConfig().getDouble("reject.vertical-force", 0.4);
 
         // Общие настройки барьера
-        borderSpeedSeconds = getConfig().getInt("border.speed-seconds", 2);
+        borderSpeedSeconds = Math.max(0, getConfig().getInt("border.speed-seconds", 10));
+        instantExpansionThreshold = getConfig().getDouble("border.instant-expansion-threshold", 1000.0);
 
         // Уведомления суммарного вклада игрока (тихое окно продлевается после каждого предмета)
         largeExpansionNotificationsEnabled = getConfig().getBoolean("large-expansion.enabled", true);
@@ -235,7 +245,7 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
         if (rewardsSection != null) {
             for (String key : rewardsSection.getKeys(false)) {
                 int value = rewardsSection.getInt(key);
-                resourceRewards.put(key.toUpperCase(), value);
+                if (value > 0) resourceRewards.put(key.toUpperCase(java.util.Locale.ROOT), value);
             }
         }
 
@@ -408,7 +418,43 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
         return meta.getDisplayName().equals(portableItemName);
     }
 
-    private void recordContribution(Item item, String material, int amount, int blocksAdded) {
+    @EventHandler(ignoreCancelled = true)
+    public void onItemMerge(ItemMergeEvent event) {
+        // Vanilla merging keeps only one thrower UUID, which can misattribute the entire stack.
+        if (largeExpansionNotificationsEnabled
+                && resourceRewards.containsKey(event.getEntity().getItemStack().getType().name())
+                && !Objects.equals(event.getEntity().getThrower(), event.getTarget().getThrower())) {
+            event.setCancelled(true);
+        }
+    }
+
+    private double expandBorder(long requestedBlocks) {
+        // Keep targeting the primary world, just like the old console command.
+        if (Bukkit.getWorlds().isEmpty()) return 0;
+        WorldBorder border = Bukkit.getWorlds().getFirst().getWorldBorder();
+        double currentSize = border.getSize();
+        long now = System.nanoTime();
+        long remaining = borderDeadline - now;
+        boolean continuing = borderAnimating && remaining > 0 && currentSize < borderTarget;
+        double base = continuing ? borderTarget : currentSize;
+        double target = Math.min(border.getMaxSize(), base + requestedBlocks);
+        if (target <= base) return 0;
+
+        // Never restart the full animation on each stack in a burst.
+        long seconds = continuing ? TimeUnit.NANOSECONDS.toSeconds(remaining) : borderSpeedSeconds;
+        if (instantExpansionThreshold > 0 && target - currentSize >= instantExpansionThreshold) seconds = 0;
+        if (seconds == 0) {
+            border.setSize(target);
+        } else {
+            border.setSize(target, seconds);
+        }
+        borderTarget = target;
+        borderDeadline = now + TimeUnit.SECONDS.toNanos(seconds);
+        borderAnimating = seconds > 0;
+        return Math.min(requestedBlocks, border.getMaxSize() - base);
+    }
+
+    private void recordContribution(Item item, String material, int amount, double blocksAdded) {
         if (!largeExpansionNotificationsEnabled) return;
 
         UUID contributorId = item.getThrower();
@@ -423,7 +469,7 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
         session.blocksAdded += blocksAdded;
         session.itemAmount += amount;
         session.contributions++;
-        session.items.merge(material, amount, Integer::sum);
+        session.items.merge(material, (long) amount, Long::sum);
 
         if (session.timeoutTask != null) session.timeoutTask.cancel();
         session.timeoutTask = new BukkitRunnable() {
@@ -446,7 +492,7 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
 
         String message = largeExpansionMessage
                 .replace("{player}", session.playerName)
-                .replace("{size}", String.valueOf(session.blocksAdded))
+                .replace("{size}", java.math.BigDecimal.valueOf(session.blocksAdded).stripTrailingZeros().toPlainString())
                 .replace("{threshold}", String.valueOf(effectiveThreshold))
                 .replace("{contributions}", String.valueOf(session.contributions))
                 .replace("{amount}", String.valueOf(session.itemAmount))
@@ -456,10 +502,10 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
 
     private static class ContributionSession {
         private final String playerName;
-        private final Map<String, Integer> items = new HashMap<>();
-        private int blocksAdded;
-        private int itemAmount;
-        private int contributions;
+        private final Map<String, Long> items = new HashMap<>();
+        private double blocksAdded;
+        private long itemAmount;
+        private long contributions;
         private BukkitTask timeoutTask;
 
         private ContributionSession(String playerName) {
@@ -474,23 +520,21 @@ public class AltarBorder extends JavaPlugin implements Listener, CommandExecutor
         center.getWorld().getNearbyEntities(center, radius, 1.0, radius).forEach(entity -> {
             if (entity instanceof Item) {
                 Item itemEntity = (Item) entity;
-                if (itemEntity.hasMetadata("altar_processed")) return;
+                if (!itemEntity.isValid() || itemEntity.hasMetadata("altar_processed")) return;
 
                 ItemStack stack = itemEntity.getItemStack();
                 String typeName = stack.getType().name();
                 int amount = stack.getAmount();
 
-                if (resourceRewards.containsKey(typeName)) {
-                    int blocksToAdd = resourceRewards.get(typeName) * amount;
-                    
-                    center.getWorld().spawnParticle(sPart, itemEntity.getLocation(), sCount, sOffset, sOffset, sOffset, 0.5);
-                    center.getWorld().playSound(center, sSound, sVol, sPit);
-
+                long reward = (long) resourceRewards.getOrDefault(typeName, 0) * amount;
+                double blocksToAdd = reward > 0 ? expandBorder(reward) : 0;
+                if (blocksToAdd > 0) {
                     recordContribution(itemEntity, typeName, amount, blocksToAdd);
+                    Location itemLocation = itemEntity.getLocation();
                     itemEntity.remove();
 
-                    Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "worldborder add " + blocksToAdd + " " + borderSpeedSeconds);
-                
+                    center.getWorld().spawnParticle(sPart, itemLocation, sCount, sOffset, sOffset, sOffset, 0.5);
+                    center.getWorld().playSound(center, sSound, sVol, sPit);
                 } else {
                     Player thrower = null;
                     double closestDist = 10.0;
